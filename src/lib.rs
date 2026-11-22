@@ -15,6 +15,7 @@ struct Grammar {
 impl Grammar {
     fn terminals(&self) -> BTreeSet<Ident> {
         let nonterminals = self.nonterminals();
+
         self.rule_sets
             .iter()
             .flat_map(|rule_set| &rule_set.variants)
@@ -103,26 +104,25 @@ struct Rule {
     rhs: Vec<Ident>,
 }
 
-fn first(grammar: &Grammar) -> BTreeMap<Ident, BTreeSet<Option<Ident>>> {
-    let mut first = BTreeMap::new();
+fn compute_first_sets(grammar: &Grammar) -> BTreeMap<Ident, BTreeSet<Option<Ident>>> {
+    let mut first_sets = BTreeMap::new();
 
     for ident in grammar.terminals() {
-        first.insert(ident.clone(), BTreeSet::from_iter([Some(ident)]));
+        first_sets.insert(ident.clone(), BTreeSet::from_iter([Some(ident)]));
     }
     for ident in grammar.nonterminals() {
-        first.insert(ident, BTreeSet::new());
+        first_sets.insert(ident, BTreeSet::new());
     }
 
-    let rules = grammar.rules();
     loop {
         let mut changed = false;
 
-        for rule in &rules {
+        for rule in grammar.rules() {
             let mut additions = BTreeSet::new();
             let mut all_nullable = true;
 
             for symbol in &rule.rhs {
-                let symbol_first = first.get(symbol).unwrap();
+                let symbol_first = first_sets.get(symbol).unwrap();
                 additions.extend(symbol_first.iter().cloned().filter(Option::is_some));
                 if !symbol_first.contains(&None) {
                     all_nullable = false;
@@ -134,7 +134,7 @@ fn first(grammar: &Grammar) -> BTreeMap<Ident, BTreeSet<Option<Ident>>> {
                 additions.insert(None);
             }
 
-            let lhs_first = first.get_mut(&rule.lhs).unwrap();
+            let lhs_first = first_sets.get_mut(&rule.lhs).unwrap();
             let old_len = lhs_first.len();
             lhs_first.extend(additions);
             changed |= lhs_first.len() != old_len;
@@ -145,7 +145,7 @@ fn first(grammar: &Grammar) -> BTreeMap<Ident, BTreeSet<Option<Ident>>> {
         }
     }
 
-    first
+    first_sets
 }
 
 #[proc_macro]
