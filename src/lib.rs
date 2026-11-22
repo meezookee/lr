@@ -104,9 +104,9 @@ struct Rule {
     rhs: Vec<Ident>,
 }
 
-type FirstSets = BTreeMap<Ident, BTreeSet<Option<Ident>>>;
+type FirstSet = BTreeSet<Option<Ident>>;
 
-fn compute_first_sets(grammar: &Grammar) -> FirstSets {
+fn compute_first_sets(grammar: &Grammar) -> BTreeMap<Ident, FirstSet> {
     let mut first_sets = BTreeMap::new();
 
     for ident in grammar.terminals() {
@@ -150,7 +150,7 @@ fn compute_first_sets(grammar: &Grammar) -> FirstSets {
     first_sets
 }
 
-fn first_of_sequence(first_sets: &FirstSets, symbols: &[Ident]) -> BTreeSet<Option<Ident>> {
+fn first_of_sequence(first_sets: &BTreeMap<Ident, FirstSet>, symbols: &[Ident]) -> FirstSet {
     let mut result = BTreeSet::new();
 
     let mut all_nullable = true;
