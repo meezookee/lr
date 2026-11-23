@@ -11,6 +11,7 @@ use syn::{
 
 struct Grammar {
     rule_sets: BTreeMap<Ident, Vec<Variant>>,
+    start_symbol: Ident,
 }
 
 impl Grammar {
@@ -34,10 +35,10 @@ impl Grammar {
 impl Parse for Grammar {
     fn parse(input: ParseStream) -> Result<Self> {
         let mut rule_sets: BTreeMap<Ident, Vec<Variant>> = BTreeMap::new();
+        let start_symbol: Ident = input.parse()?;
+        let mut lhs = start_symbol.clone();
 
-        while !input.is_empty() {
-            let lhs = input.parse()?;
-
+        loop {
             let content;
             braced!(content in input);
 
@@ -47,9 +48,18 @@ impl Parse for Grammar {
             }
 
             rule_sets.entry(lhs).or_default().extend(variants);
+
+            if input.is_empty() {
+                break;
+            }
+
+            lhs = input.parse()?;
         }
 
-        Ok(Self { rule_sets })
+        Ok(Self {
+            rule_sets,
+            start_symbol,
+        })
     }
 }
 
