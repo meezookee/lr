@@ -91,17 +91,41 @@ struct Item {
     lhs: Ident,
     rhs: Vec<Ident>,
     dot: usize,
-    lookahead: Ident,
+    lookahead: Lookahead,
 }
 
-fn compute_first_sets(grammar: &Grammar) -> BTreeMap<Ident, BTreeSet<Option<Ident>>> {
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum Lookahead {
+    Ident(Ident),
+    Eoi,
+}
+
+struct FirstSet {
+    terminals: BTreeSet<Ident>,
+    is_nullable: bool,
+}
+
+fn compute_first_sets(grammar: &Grammar) -> BTreeMap<Ident, FirstSet> {
     let mut first_sets = BTreeMap::new();
 
     for ident in grammar.terminals() {
-        first_sets.insert(ident.clone(), BTreeSet::from_iter([Some(ident)]));
+        first_sets.insert(
+            ident.clone(),
+            FirstSet {
+                terminals: BTreeSet::from_iter([ident]),
+                is_nullable: false,
+            },
+        );
     }
+
     for ident in grammar.nonterminals() {
-        first_sets.insert(ident, BTreeSet::new());
+        first_sets.insert(
+            ident,
+            FirstSet {
+                terminals: BTreeSet::new(),
+                is_nullable: false,
+            },
+        );
     }
 
     loop {
@@ -109,26 +133,28 @@ fn compute_first_sets(grammar: &Grammar) -> BTreeMap<Ident, BTreeSet<Option<Iden
 
         for (lhs, variants) in &grammar.rule_sets {
             for variant in variants {
-                let mut additions = BTreeSet::new();
+                let mut additions = Vec::new();
                 let mut all_nullable = true;
 
                 for symbol in &variant.rhs {
                     let symbol_first = first_sets.get(symbol).unwrap();
-                    additions.extend(symbol_first.iter().cloned().filter(Option::is_some));
-                    if !symbol_first.contains(&None) {
+                    additions.extend(symbol_first.terminals.iter().cloned());
+                    if !symbol_first.is_nullable {
                         all_nullable = false;
                         break;
                     }
                 }
 
+                let lhs_first = first_sets.get_mut(&lhs).unwrap();
+                let old_len = lhs_first.terminals.len();
+                let was_nullable = lhs_first.is_nullable;
+
+                lhs_first.terminals.extend(additions);
                 if all_nullable {
-                    additions.insert(None);
+                    lhs_first.is_nullable = true;
                 }
 
-                let lhs_first = first_sets.get_mut(&lhs).unwrap();
-                let old_len = lhs_first.len();
-                lhs_first.extend(additions);
-                changed |= lhs_first.len() != old_len;
+                changed |= old_len < lhs_first.terminals.len() || (all_nullable && !was_nullable);
             }
         }
 
@@ -141,18 +167,18 @@ fn compute_first_sets(grammar: &Grammar) -> BTreeMap<Ident, BTreeSet<Option<Iden
 }
 
 fn first_of_sequence(
-    first_sets: &BTreeMap<Ident, BTreeSet<Option<Ident>>>,
+    first_sets: &BTreeMap<Ident, FirstSet>,
     symbols: &[Ident],
-    lookahead: Ident,
-) -> BTreeSet<Ident> {
+    lookahead: Lookahead,
+) -> BTreeSet<Lookahead> {
     let mut result = BTreeSet::new();
 
     let mut all_nullable = true;
 
     for symbol in symbols {
         let symbol_first = first_sets.get(symbol).unwrap();
-        result.extend(symbol_first.iter().cloned().filter_map(identity));
-        if !symbol_first.contains(&None) {
+        result.extend(symbol_first.terminals.iter().cloned().map(Lookahead::Ident));
+        if !symbol_first.is_nullable {
             all_nullable = false;
             break;
         }
@@ -167,7 +193,7 @@ fn first_of_sequence(
 
 fn closure(
     grammar: &Grammar,
-    first_sets: &BTreeMap<Ident, BTreeSet<Option<Ident>>>,
+    first_sets: &BTreeMap<Ident, FirstSet>,
     item_set: &mut BTreeSet<Item>,
 ) {
     loop {
@@ -207,6 +233,30 @@ fn closure(
             break;
         }
     }
+}
+
+fn goto(
+    grammar: &Grammar,
+    first_sets: &BTreeMap<Ident, FirstSet>,
+    item_set: &BTreeSet<Item>,
+    symbol: &Ident,
+) -> BTreeSet<Item> {
+    let mut result = BTreeSet::new();
+
+    for item in item_set {
+        if item.rhs.get(item.dot) != Some(symbol) {
+            continue;
+        }
+        result.insert(Item {
+            lhs: item.lhs.clone(),
+            rhs: item.rhs.clone(),
+            dot: item.dot + 1,
+            lookahead: item.lookahead.clone(),
+        });
+    }
+
+    closure(grammar, first_sets, &mut result);
+    result
 }
 
 #[proc_macro]
