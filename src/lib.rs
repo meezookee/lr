@@ -29,23 +29,11 @@ impl Grammar {
     fn nonterminals(&self) -> BTreeSet<Ident> {
         self.rule_sets.keys().cloned().collect()
     }
-
-    fn rules(&self) -> Vec<Rule> {
-        self.rule_sets
-            .iter()
-            .flat_map(|(lhs, variants)| {
-                variants.iter().map(|variant| Rule {
-                    lhs: lhs.clone(),
-                    rhs: variant.rhs.clone(),
-                })
-            })
-            .collect()
-    }
 }
 
 impl Parse for Grammar {
     fn parse(input: ParseStream) -> Result<Self> {
-        let mut rule_sets = BTreeMap::new();
+        let mut rule_sets: BTreeMap<Ident, Vec<Variant>> = BTreeMap::new();
 
         while !input.is_empty() {
             let lhs = input.parse()?;
@@ -58,7 +46,7 @@ impl Parse for Grammar {
                 variants.push(content.parse()?);
             }
 
-            rule_sets.insert(lhs, variants);
+            rule_sets.entry(lhs).or_default().extend(variants);
         }
 
         Ok(Self { rule_sets })
@@ -89,14 +77,9 @@ impl Parse for Variant {
 }
 
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
-struct Rule {
+struct Item {
     lhs: Ident,
     rhs: Vec<Ident>,
-}
-
-#[derive(PartialEq, Eq, PartialOrd, Ord)]
-struct Item {
-    rule: Rule,
     dot: usize,
     lookahead: Ident,
 }
@@ -114,27 +97,29 @@ fn compute_first_sets(grammar: &Grammar) -> BTreeMap<Ident, BTreeSet<Option<Iden
     loop {
         let mut changed = false;
 
-        for rule in grammar.rules() {
-            let mut additions = BTreeSet::new();
-            let mut all_nullable = true;
+        for (lhs, variants) in &grammar.rule_sets {
+            for variant in variants {
+                let mut additions = BTreeSet::new();
+                let mut all_nullable = true;
 
-            for symbol in &rule.rhs {
-                let symbol_first = first_sets.get(symbol).unwrap();
-                additions.extend(symbol_first.iter().cloned().filter(Option::is_some));
-                if !symbol_first.contains(&None) {
-                    all_nullable = false;
-                    break;
+                for symbol in &variant.rhs {
+                    let symbol_first = first_sets.get(symbol).unwrap();
+                    additions.extend(symbol_first.iter().cloned().filter(Option::is_some));
+                    if !symbol_first.contains(&None) {
+                        all_nullable = false;
+                        break;
+                    }
                 }
-            }
 
-            if all_nullable {
-                additions.insert(None);
-            }
+                if all_nullable {
+                    additions.insert(None);
+                }
 
-            let lhs_first = first_sets.get_mut(&rule.lhs).unwrap();
-            let old_len = lhs_first.len();
-            lhs_first.extend(additions);
-            changed |= lhs_first.len() != old_len;
+                let lhs_first = first_sets.get_mut(&lhs).unwrap();
+                let old_len = lhs_first.len();
+                lhs_first.extend(additions);
+                changed |= lhs_first.len() != old_len;
+            }
         }
 
         if !changed {
@@ -154,10 +139,10 @@ fn first_of_sequence(
 
     let mut all_nullable = true;
 
-    for x in symbols {
-        let x_first = first_sets.get(x).unwrap();
-        result.extend(x_first.iter().cloned().filter_map(identity));
-        if !x_first.contains(&None) {
+    for symbol in symbols {
+        let symbol_first = first_sets.get(symbol).unwrap();
+        result.extend(symbol_first.iter().cloned().filter_map(identity));
+        if !symbol_first.contains(&None) {
             all_nullable = false;
             break;
         }
@@ -180,24 +165,25 @@ fn closure(
         let mut additions = BTreeSet::new();
 
         for item in item_set.iter() {
-            let Some(B) = item.rule.rhs.get(item.dot) else {
+            let Some(lhs) = item.rhs.get(item.dot) else {
                 continue;
             };
 
-            let Some(variants) = grammar.rule_sets.get(B) else {
+            let Some(variants) = grammar.rule_sets.get(lhs) else {
                 continue;
             };
 
-            for rule in variants {
-                let beta = &item.rule.rhs[item.dot + 1..];
-                for b in first_of_sequence(first_sets, beta, item.lookahead.clone()) {
+            for variant in variants {
+                for lookahead in first_of_sequence(
+                    first_sets,
+                    &item.rhs[item.dot + 1..],
+                    item.lookahead.clone(),
+                ) {
                     additions.insert(Item {
-                        rule: Rule {
-                            lhs: B.clone(),
-                            rhs: rule.rhs.clone(),
-                        },
+                        lhs: lhs.clone(),
+                        rhs: variant.rhs.clone(),
                         dot: 0,
-                        lookahead: b,
+                        lookahead,
                     });
                 }
             }
