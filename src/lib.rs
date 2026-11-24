@@ -30,6 +30,12 @@ impl Grammar {
     fn nonterminals(&self) -> BTreeSet<Ident> {
         self.rule_sets.keys().cloned().collect()
     }
+
+    fn symbols(&self) -> BTreeSet<Ident> {
+        let mut symbols = self.nonterminals();
+        symbols.extend(self.terminals());
+        symbols
+    }
 }
 
 impl Parse for Grammar {
@@ -88,10 +94,16 @@ impl Parse for Variant {
 
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
 struct Item {
-    lhs: Ident,
+    lhs: Nonterminal,
     rhs: Vec<Ident>,
     dot: usize,
     lookahead: Lookahead,
+}
+
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum Nonterminal {
+    Start,
+    Ident(Ident),
 }
 
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -216,7 +228,7 @@ fn closure(
                     item.lookahead.clone(),
                 ) {
                     additions.insert(Item {
-                        lhs: lhs.clone(),
+                        lhs: Nonterminal::Ident(lhs.clone()),
                         rhs: variant.rhs.clone(),
                         dot: 0,
                         lookahead,
@@ -257,6 +269,41 @@ fn goto(
 
     closure(grammar, first_sets, &mut result);
     result
+}
+
+fn items(grammar: &Grammar, first_sets: &BTreeMap<Ident, FirstSet>) -> BTreeSet<BTreeSet<Item>> {
+    let mut initial = BTreeSet::from_iter([Item {
+        lhs: Nonterminal::Start,
+        rhs: vec![grammar.start_symbol.clone()],
+        dot: 0,
+        lookahead: Lookahead::Eoi,
+    }]);
+    closure(grammar, first_sets, &mut initial);
+    let mut closures = BTreeSet::from_iter([initial]);
+
+    loop {
+        let mut additions = Vec::new();
+
+        for item_set in &closures {
+            for symbol in grammar.symbols() {
+                let next = goto(grammar, first_sets, item_set, &symbol);
+                if next.is_empty() {
+                    continue;
+                }
+                additions.push(next);
+            }
+        }
+
+        let old_len = closures.len();
+        closures.extend(additions);
+        let changed = old_len < closures.len();
+
+        if !changed {
+            break;
+        }
+    }
+
+    closures
 }
 
 #[proc_macro]
