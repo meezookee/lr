@@ -250,12 +250,12 @@ fn closure(
 fn goto(
     grammar: &Grammar,
     first_sets: &BTreeMap<Ident, FirstSet>,
-    item_set: &BTreeSet<Item>,
+    from: &BTreeSet<Item>,
     symbol: &Ident,
 ) -> BTreeSet<Item> {
     let mut result = BTreeSet::new();
 
-    for item in item_set {
+    for item in from {
         if item.rhs.get(item.dot) != Some(symbol) {
             continue;
         }
@@ -271,7 +271,10 @@ fn goto(
     result
 }
 
-fn items(grammar: &Grammar, first_sets: &BTreeMap<Ident, FirstSet>) -> BTreeSet<BTreeSet<Item>> {
+fn items(
+    grammar: &Grammar,
+    first_sets: &BTreeMap<Ident, FirstSet>,
+) -> (BTreeMap<BTreeSet<Item>, u32>, BTreeMap<(u32, Ident), u32>) {
     let mut initial = BTreeSet::from_iter([Item {
         lhs: Nonterminal::Start,
         rhs: vec![grammar.start_symbol.clone()],
@@ -279,23 +282,37 @@ fn items(grammar: &Grammar, first_sets: &BTreeMap<Ident, FirstSet>) -> BTreeSet<
         lookahead: Lookahead::Eoi,
     }]);
     closure(grammar, first_sets, &mut initial);
-    let mut closures = BTreeSet::from_iter([initial]);
+    let mut closures = BTreeMap::from_iter([(initial, 0)]);
+
+    let mut transitions = BTreeMap::new();
+    let mut id = 1;
 
     loop {
-        let mut additions = Vec::new();
+        let mut additions = BTreeMap::new();
 
-        for item_set in &closures {
+        for (from, from_id) in &closures {
             for symbol in grammar.symbols() {
-                let next = goto(grammar, first_sets, item_set, &symbol);
-                if next.is_empty() {
+                let to = goto(grammar, first_sets, from, &symbol);
+                if to.is_empty() {
                     continue;
                 }
-                additions.push(next);
+
+                let to_id = match closures.get(&to).or_else(|| additions.get(&to)) {
+                    Some(&known_id) => known_id,
+                    None => {
+                        let new_id = id;
+                        id += 1;
+                        additions.insert(to, new_id);
+                        new_id
+                    }
+                };
+
+                transitions.insert((*from_id, symbol), to_id);
             }
         }
 
         let old_len = closures.len();
-        closures.extend(additions);
+        closures.append(&mut additions);
         let changed = old_len < closures.len();
 
         if !changed {
@@ -303,7 +320,7 @@ fn items(grammar: &Grammar, first_sets: &BTreeMap<Ident, FirstSet>) -> BTreeSet<
         }
     }
 
-    closures
+    (closures, transitions)
 }
 
 #[proc_macro]
