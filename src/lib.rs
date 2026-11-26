@@ -1,16 +1,15 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::convert::identity;
 
 use proc_macro::TokenStream;
 use quote::quote;
-use syn::parse_macro_input;
 use syn::{
-    Ident, Result, Token, braced,
+    Ident, ImplItem, ImplItemFn, ItemImpl, Result, Token,
     parse::{Parse, ParseStream},
+    parse_macro_input,
 };
 
 struct Grammar {
-    rule_sets: BTreeMap<Ident, Vec<Variant>>,
+    rules: Vec<Rule>,
     start_symbol: Ident,
 }
 
@@ -18,77 +17,22 @@ impl Grammar {
     fn terminals(&self) -> BTreeSet<Ident> {
         let nonterminals = self.nonterminals();
 
-        self.rule_sets
+        self.rules
             .iter()
-            .flat_map(|(_, variants)| variants)
-            .flat_map(|variant| &variant.rhs)
+            .flat_map(|rule| &rule.rhs)
             .filter(|symbol| !nonterminals.contains(*symbol))
             .cloned()
             .collect()
     }
 
     fn nonterminals(&self) -> BTreeSet<Ident> {
-        self.rule_sets.keys().cloned().collect()
+        self.rules.iter().map(|rule| &rule.lhs).cloned().collect()
     }
 
     fn symbols(&self) -> BTreeSet<Ident> {
         let mut symbols = self.nonterminals();
         symbols.extend(self.terminals());
         symbols
-    }
-}
-
-impl Parse for Grammar {
-    fn parse(input: ParseStream) -> Result<Self> {
-        let mut rule_sets: BTreeMap<Ident, Vec<Variant>> = BTreeMap::new();
-        let start_symbol: Ident = input.parse()?;
-        let mut lhs = start_symbol.clone();
-
-        loop {
-            let content;
-            braced!(content in input);
-
-            let mut variants = Vec::new();
-            while !content.is_empty() {
-                variants.push(content.parse()?);
-            }
-
-            rule_sets.entry(lhs).or_default().extend(variants);
-
-            if input.is_empty() {
-                break;
-            }
-
-            lhs = input.parse()?;
-        }
-
-        Ok(Self {
-            rule_sets,
-            start_symbol,
-        })
-    }
-}
-
-struct Variant {
-    ident: Ident,
-    rhs: Vec<Ident>,
-}
-
-impl Parse for Variant {
-    fn parse(input: ParseStream) -> Result<Self> {
-        let ident = input.parse()?;
-
-        input.parse::<Token![:]>()?;
-
-        let mut rhs = Vec::new();
-        while !input.peek(Token![,]) && !input.is_empty() {
-            rhs.push(input.parse()?);
-        }
-        if input.peek(Token![,]) {
-            input.parse::<Token![,]>()?;
-        }
-
-        Ok(Self { ident, rhs })
     }
 }
 
@@ -143,31 +87,29 @@ fn compute_first_sets(grammar: &Grammar) -> BTreeMap<Ident, FirstSet> {
     loop {
         let mut changed = false;
 
-        for (lhs, variants) in &grammar.rule_sets {
-            for variant in variants {
-                let mut additions = Vec::new();
-                let mut all_nullable = true;
+        for rule in &grammar.rules {
+            let mut additions = Vec::new();
+            let mut all_nullable = true;
 
-                for symbol in &variant.rhs {
-                    let symbol_first = first_sets.get(symbol).unwrap();
-                    additions.extend(symbol_first.terminals.iter().cloned());
-                    if !symbol_first.is_nullable {
-                        all_nullable = false;
-                        break;
-                    }
+            for symbol in &rule.rhs {
+                let symbol_first = first_sets.get(symbol).unwrap();
+                additions.extend(symbol_first.terminals.iter().cloned());
+                if !symbol_first.is_nullable {
+                    all_nullable = false;
+                    break;
                 }
-
-                let lhs_first = first_sets.get_mut(&lhs).unwrap();
-                let old_len = lhs_first.terminals.len();
-                let was_nullable = lhs_first.is_nullable;
-
-                lhs_first.terminals.extend(additions);
-                if all_nullable {
-                    lhs_first.is_nullable = true;
-                }
-
-                changed |= old_len < lhs_first.terminals.len() || (all_nullable && !was_nullable);
             }
+
+            let lhs_first = first_sets.get_mut(&rule.lhs).unwrap();
+            let old_len = lhs_first.terminals.len();
+            let was_nullable = lhs_first.is_nullable;
+
+            lhs_first.terminals.extend(additions);
+            if all_nullable {
+                lhs_first.is_nullable = true;
+            }
+
+            changed |= old_len < lhs_first.terminals.len() || (all_nullable && !was_nullable);
         }
 
         if !changed {
@@ -217,11 +159,11 @@ fn closure(
                 continue;
             };
 
-            let Some(variants) = grammar.rule_sets.get(lhs) else {
-                continue;
-            };
+            for rule in &grammar.rules {
+                if &rule.lhs != lhs {
+                    continue;
+                }
 
-            for variant in variants {
                 for lookahead in first_of_sequence(
                     first_sets,
                     &item.rhs[item.dot + 1..],
@@ -229,7 +171,7 @@ fn closure(
                 ) {
                     additions.insert(Item {
                         lhs: Nonterminal::Ident(lhs.clone()),
-                        rhs: variant.rhs.clone(),
+                        rhs: rule.rhs.clone(),
                         dot: 0,
                         lookahead,
                     });
@@ -323,11 +265,102 @@ fn items(
     (closures, transitions)
 }
 
-#[proc_macro]
-pub fn grammar(input: TokenStream) -> TokenStream {
-    let input = parse_macro_input!(input as Grammar);
+mod kw {
+    syn::custom_keyword!(start);
+}
 
-    let output = quote! {};
+struct Args {
+    _kw_start: kw::start,
+    _eq: Token![=],
+    start: Ident,
+}
 
-    TokenStream::from(output)
+impl Parse for Args {
+    fn parse(input: ParseStream) -> Result<Self> {
+        Ok(Self {
+            _kw_start: input.parse()?,
+            _eq: input.parse()?,
+            start: input.parse()?,
+        })
+    }
+}
+
+struct Rule {
+    lhs: Ident,
+    rhs: Vec<Ident>,
+}
+
+impl Parse for Rule {
+    fn parse(input: ParseStream) -> Result<Self> {
+        let lhs = input.parse()?;
+
+        input.parse::<Token![:]>()?;
+
+        let mut rhs = Vec::new();
+        while !input.is_empty() {
+            rhs.push(input.parse()?);
+        }
+
+        Ok(Self { lhs, rhs })
+    }
+}
+
+#[proc_macro_attribute]
+pub fn grammar(args: TokenStream, input: TokenStream) -> TokenStream {
+    let args = parse_macro_input!(args as Args);
+    let input = parse_macro_input!(input as ItemImpl);
+
+    let rules = match gather_rules(&input) {
+        Ok(rules) => rules,
+        Err(err) => return TokenStream::from(err.into_compile_error()),
+    };
+
+    let grammar = Grammar {
+        rules,
+        start_symbol: args.start,
+    };
+
+    let item_impl = ItemImpl {
+        items: input
+            .items
+            .into_iter()
+            .map(|item| match item {
+                ImplItem::Fn(item_fn) => ImplItem::Fn(ImplItemFn {
+                    attrs: item_fn
+                        .attrs
+                        .into_iter()
+                        .filter(|attribute| match attribute.path().get_ident() {
+                            Some(ident) if ident == "rule" => false,
+                            _ => true,
+                        })
+                        .collect(),
+                    ..item_fn
+                }),
+                _ => item,
+            })
+            .collect(),
+        ..input
+    };
+
+    let expanded = quote! { #item_impl };
+
+    TokenStream::from(expanded)
+}
+
+fn gather_rules(item_impl: &ItemImpl) -> Result<Vec<Rule>> {
+    let mut rules = Vec::new();
+
+    for item in &item_impl.items {
+        let ImplItem::Fn(item_fn) = item else {
+            continue;
+        };
+        for attribute in &item_fn.attrs {
+            if !matches! (attribute.path().get_ident(), Some(ident) if ident == "rule") {
+                continue;
+            };
+            rules.push(attribute.parse_args()?);
+        }
+    }
+
+    Ok(rules)
 }
