@@ -270,16 +270,14 @@ mod kw {
 }
 
 struct Args {
-    _kw_start: kw::start,
-    _eq: Token![=],
     start: Ident,
 }
 
 impl Parse for Args {
     fn parse(input: ParseStream) -> Result<Self> {
+        input.parse::<kw::start>()?;
+        input.parse::<Token![=]>()?;
         Ok(Self {
-            _kw_start: input.parse()?,
-            _eq: input.parse()?,
             start: input.parse()?,
         })
     }
@@ -320,7 +318,15 @@ pub fn grammar(args: TokenStream, input: TokenStream) -> TokenStream {
         start_symbol: args.start,
     };
 
-    let item_impl = ItemImpl {
+    let item_impl = strip_attributes(input);
+
+    let expanded = quote! { #item_impl };
+
+    TokenStream::from(expanded)
+}
+
+fn strip_attributes(input: ItemImpl) -> ItemImpl {
+    ItemImpl {
         items: input
             .items
             .into_iter()
@@ -340,11 +346,7 @@ pub fn grammar(args: TokenStream, input: TokenStream) -> TokenStream {
             })
             .collect(),
         ..input
-    };
-
-    let expanded = quote! { #item_impl };
-
-    TokenStream::from(expanded)
+    }
 }
 
 fn gather_rules(item_impl: &ItemImpl) -> Result<Vec<Rule>> {
