@@ -2,11 +2,41 @@ use recasc::grammar;
 
 struct Parser;
 
-#[grammar(start = Expr)]
-impl Parser {
-    #[rule(Expr: Expr Plus Expr)]
-    fn expr(&mut self) {}
-}
+struct Num(u32);
+struct LParen;
+struct RParen;
+struct Plus;
+struct Times;
 
-#[test]
-fn it_works() {}
+#[grammar(start = Sum)]
+impl Parser {
+    #[rule(Sum: Sum Plus Product)]
+    fn sum(&mut self, lhs: u32, _plus: Plus, rhs: u32) -> u32 {
+        lhs + rhs
+    }
+
+    #[rule(Sum: Product)]
+    fn sum_product(&mut self, value: u32) -> u32 {
+        value
+    }
+
+    #[rule(Product: Product Times Term)]
+    fn product(&mut self, lhs: u32, _times: Times, rhs: u32) -> u32 {
+        lhs * rhs
+    }
+
+    #[rule(Sum: Term)]
+    fn product_term(&mut self, value: u32) -> u32 {
+        value
+    }
+
+    #[rule(Term: Num)]
+    fn u32(&mut self, Num(value): Num) -> u32 {
+        value
+    }
+
+    #[rule(Term: LParen Sum RParen)]
+    fn parenthesized(&mut self, _lp: LParen, value: u32, _rp: RParen) -> u32 {
+        value
+    }
+}
