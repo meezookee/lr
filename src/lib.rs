@@ -92,16 +92,16 @@ pub fn grammar(args: TokenStream, input: TokenStream) -> TokenStream {
         rules,
         start_symbol: args.start,
     };
-    let (gotos, actions) = automaton::build_automaton(&grammar);
+    let parser_table = automaton::parser_table(&grammar);
 
     let mut item_impl = strip_attributes(input);
 
     let parser_name = &item_impl.self_ty;
 
-    for (id, state) in actions.iter().enumerate() {
+    for (id, state) in parser_table.states.iter().enumerate() {
         let state_name = format_ident!("state{}", id);
 
-        let action = state.iter().flat_map(|(lookahead, actions)| {
+        let action = state.actions.iter().flat_map(|(lookahead, actions)| {
             let grammar = &grammar;
             let pattern = match lookahead {
                 Lookahead::Ident(ident) => quote! { Some(Token::#ident(token)) },
@@ -138,21 +138,12 @@ pub fn grammar(args: TokenStream, input: TokenStream) -> TokenStream {
             })
         });
 
-        let nonterminals = grammar.nonterminals();
-        let goto = match gotos.get(&id) {
-            Some(goto) => goto
-                .iter()
-                .filter_map(|(symbol, to)| {
-                    nonterminals.contains(symbol).then(|| {
-                        let state_name = format_ident!("state{to}");
-                        quote! {
-                            Value::#symbol(value) => #parser_name::#state_name(input),
-                        }
-                    })
-                })
-                .collect(),
-            None => Vec::new(),
-        };
+        let goto = parser_table.states[id].gotos.iter().map(|(symbol, to)| {
+            let state_name = format_ident!("state{to}");
+            quote! {
+                Value::#symbol(value) => #parser_name::#state_name(input),
+            }
+        });
 
         let doc = automaton::generate_doc(state);
 

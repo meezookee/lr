@@ -181,10 +181,7 @@ fn goto(
 fn items(
     grammar: &Grammar,
     first_sets: &BTreeMap<Ident, FirstSet>,
-) -> (
-    BTreeMap<BTreeSet<Item>, usize>,
-    BTreeMap<usize, BTreeMap<Ident, usize>>,
-) {
+) -> (BTreeMap<BTreeSet<Item>, usize>, Vec<BTreeMap<Ident, usize>>) {
     let mut initial = BTreeSet::from_iter([Item {
         rule_id: RuleId::Start,
         dot: 0,
@@ -193,13 +190,13 @@ fn items(
     closure(grammar, first_sets, &mut initial);
     let mut closures = BTreeMap::from_iter([(initial, 0)]);
 
-    let mut gotos = BTreeMap::<_, BTreeMap<_, _>>::new();
+    let mut transitions = Vec::<BTreeMap<_, _>>::new();
     let mut id = 1;
 
     loop {
         let mut additions = BTreeMap::new();
 
-        for (from, from_id) in &closures {
+        for (from, &from_id) in &closures {
             for symbol in grammar.symbols() {
                 let to = goto(grammar, first_sets, from, &symbol);
                 if to.is_empty() {
@@ -216,7 +213,10 @@ fn items(
                     }
                 };
 
-                gotos.entry(*from_id).or_default().insert(symbol, to_id);
+                if transitions.len() <= from_id {
+                    transitions.resize_with(from_id + 1, BTreeMap::new);
+                }
+                transitions[from_id].insert(symbol, to_id);
             }
         }
 
@@ -229,13 +229,13 @@ fn items(
         }
     }
 
-    (closures, gotos)
+    (closures, transitions)
 }
 
-pub(crate) fn generate_doc(state: &BTreeMap<Lookahead, BTreeSet<Action>>) -> String {
+pub(crate) fn generate_doc(state: &State) -> String {
     let mut doc = String::new();
 
-    for (lookahead, actions) in state {
+    for (lookahead, actions) in &state.actions {
         for action in actions {
             let symbol = match lookahead {
                 Lookahead::Ident(ident) => ident.to_string(),
@@ -256,31 +256,44 @@ pub(crate) fn generate_doc(state: &BTreeMap<Lookahead, BTreeSet<Action>>) -> Str
         }
     }
 
+    doc.push('\n');
+
+    for (symbol, id) in &state.gotos {
+        writeln!(&mut doc, "{}\tgo to state {}", symbol, id).unwrap();
+    }
+
     doc
 }
 
-fn action_table(
+fn states(
     grammar: &Grammar,
     item_sets: &BTreeMap<BTreeSet<Item>, usize>,
-    goto: &BTreeMap<usize, BTreeMap<Ident, usize>>,
-) -> Vec<BTreeMap<Lookahead, BTreeSet<Action>>> {
-    let mut actions = Vec::from_fn(item_sets.len(), |_| BTreeMap::<_, BTreeSet<_>>::new());
+    goto: &[BTreeMap<Ident, usize>],
+) -> Vec<State> {
+    let mut states = Vec::new();
+    states.resize_with(item_sets.len(), State::default);
 
     for (item_set, &state_id) in item_sets {
         for item in item_set {
-            let symbol = grammar.rhs(item.rule_id).get(item.dot);
-
-            match symbol {
-                Some(symbol) if grammar.terminals().contains(&symbol) => {
-                    actions[state_id]
-                        .entry(Lookahead::Ident(symbol.clone()))
-                        .or_default()
-                        .insert(Action::Shift(goto[&state_id][symbol]));
+            match grammar.rhs(item.rule_id).get(item.dot) {
+                Some(symbol) => {
+                    if grammar.terminals().contains(&symbol) {
+                        states[state_id]
+                            .actions
+                            .entry(Lookahead::Ident(symbol.clone()))
+                            .or_default()
+                            .insert(Action::Shift(goto[state_id][symbol]));
+                    } else {
+                        states[state_id]
+                            .gotos
+                            .insert(symbol.clone(), goto[state_id][symbol]);
+                    }
                 }
 
                 None => match item.rule_id {
                     RuleId::User(rule_id) => {
-                        actions[state_id]
+                        states[state_id]
+                            .actions
                             .entry(item.lookahead.clone())
                             .or_default()
                             .insert(Action::Reduce(rule_id));
@@ -288,29 +301,33 @@ fn action_table(
 
                     RuleId::Start => {
                         assert_eq!(item.lookahead, Lookahead::End);
-                        actions[state_id]
+                        states[state_id]
+                            .actions
                             .entry(Lookahead::End)
                             .or_default()
                             .insert(Action::Accept);
                     }
                 },
-
-                _ => {}
             }
         }
     }
 
-    actions
+    states
 }
 
-pub(crate) fn build_automaton(
-    grammar: &Grammar,
-) -> (
-    BTreeMap<usize, BTreeMap<Ident, usize>>,
-    Vec<BTreeMap<Lookahead, BTreeSet<Action>>>,
-) {
+pub(crate) fn parser_table(grammar: &Grammar) -> ParserTable {
     let first_sets = compute_first_sets(grammar);
-    let (item_sets, gotos) = items(grammar, &first_sets);
-    let actions = action_table(grammar, &item_sets, &gotos);
-    (gotos, actions)
+    let (item_sets, transitions) = items(grammar, &first_sets);
+    let states = states(grammar, &item_sets, &transitions);
+    ParserTable { states }
+}
+
+pub struct ParserTable {
+    pub states: Vec<State>,
+}
+
+#[derive(Default)]
+pub struct State {
+    pub actions: BTreeMap<Lookahead, BTreeSet<Action>>,
+    pub gotos: BTreeMap<Ident, usize>,
 }
