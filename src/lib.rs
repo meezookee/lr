@@ -4,6 +4,7 @@ mod kw {
     syn::custom_keyword!(start);
 }
 
+use std::fmt::Write as _;
 use std::{collections::BTreeSet, slice};
 
 use proc_macro::TokenStream;
@@ -14,7 +15,7 @@ use syn::{
     parse_macro_input, parse_quote,
 };
 
-use automaton::{Action, Lookahead};
+use automaton::{Action, Lookahead, State};
 
 struct Grammar {
     rules: Vec<Rule>,
@@ -96,13 +97,16 @@ pub fn grammar(args: TokenStream, input: TokenStream) -> TokenStream {
 
     let mut item_impl = strip_attributes(input);
 
-    let parser_name = &item_impl.self_ty;
-
     for (id, state) in parser_table.states.iter().enumerate() {
         let state_name = format_ident!("state{}", id);
 
+        let arg: Vec<proc_macro2::TokenStream> = vec![];
+        let arg_type: Vec<proc_macro2::TokenStream> = vec![];
+
         let action = state.actions.iter().flat_map(|(lookahead, actions)| {
             let grammar = &grammar;
+            let arg = &arg;
+
             let pattern = match lookahead {
                 Lookahead::Ident(ident) => quote! { Some(Token::#ident(token)) },
                 Lookahead::End => quote! { None },
@@ -113,8 +117,8 @@ pub fn grammar(args: TokenStream, input: TokenStream) -> TokenStream {
                     Action::Shift(id) => {
                         let state_name = format_ident!("state{}", id);
                         quote! {
-                            input.next();
-                            #parser_name::#state_name(input)
+                            input.next().unwrap();
+                            self.#state_name(input, #( #arg, )* token)
                         }
                     }
 
@@ -126,7 +130,7 @@ pub fn grammar(args: TokenStream, input: TokenStream) -> TokenStream {
                         quote! {
                             return Reduction {
                                 pop_count: #pop_count,
-                                value: Value::#variant(#parser_name::#semantic_action()),
+                                value: Value::#variant(self.#semantic_action(#( #arg, )* token)),
                             };
                         }
                     }
@@ -141,19 +145,20 @@ pub fn grammar(args: TokenStream, input: TokenStream) -> TokenStream {
         let goto = parser_table.states[id].gotos.iter().map(|(symbol, to)| {
             let state_name = format_ident!("state{to}");
             quote! {
-                Value::#symbol(value) => #parser_name::#state_name(input),
+                Value::#symbol(value) => self.#state_name(input, value),
             }
         });
 
-        let doc = automaton::generate_doc(state);
+        let doc = generate_doc(state);
 
         let expanded = quote! {
             #[doc = #doc]
             fn #state_name(
+                &mut self,
                 input: &mut std::iter::Peekable<impl Iterator<Item = Token>>,
+                #( #arg: #arg_type, )*
             ) -> Reduction {
-                let token = input.peek();
-                let mut reduction = match token {
+                let mut reduction = match input.peek() {
                     #( #action )*
                     _ => panic!("unexpected token"),
                 };
@@ -176,7 +181,7 @@ pub fn grammar(args: TokenStream, input: TokenStream) -> TokenStream {
 
     let terminal = grammar.terminals();
 
-    // FIXME: ugly
+    // FIXME: ugly and incorrect
     let mut variants = grammar
         .rules
         .iter()
@@ -204,6 +209,39 @@ pub fn grammar(args: TokenStream, input: TokenStream) -> TokenStream {
     };
 
     TokenStream::from(expanded)
+}
+
+fn generate_doc(state: &State) -> String {
+    let mut doc = String::new();
+
+    for (lookahead, actions) in &state.actions {
+        for action in actions {
+            let symbol = match lookahead {
+                Lookahead::Ident(ident) => ident.to_string(),
+                Lookahead::End => "$".to_string(),
+            };
+
+            match action {
+                Action::Shift(id) => {
+                    writeln!(&mut doc, "{}\tshift, and go to state {}", symbol, id).unwrap();
+                }
+
+                Action::Reduce(id) => {
+                    writeln!(&mut doc, "{}\treduce using rule {}", symbol, id).unwrap();
+                }
+
+                Action::Accept => doc.push_str("accept\n"),
+            }
+        }
+    }
+
+    doc.push('\n');
+
+    for (symbol, id) in &state.gotos {
+        writeln!(&mut doc, "{}\tgo to state {}", symbol, id).unwrap();
+    }
+
+    doc
 }
 
 fn strip_attributes(input: ItemImpl) -> ItemImpl {

@@ -1,7 +1,6 @@
 use crate::{Grammar, RuleId};
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fmt::Write as _;
 use syn::Ident;
 
 struct FirstSet {
@@ -232,39 +231,6 @@ fn items(
     (closures, transitions)
 }
 
-pub(crate) fn generate_doc(state: &State) -> String {
-    let mut doc = String::new();
-
-    for (lookahead, actions) in &state.actions {
-        for action in actions {
-            let symbol = match lookahead {
-                Lookahead::Ident(ident) => ident.to_string(),
-                Lookahead::End => "$".to_string(),
-            };
-
-            match action {
-                Action::Shift(id) => {
-                    writeln!(&mut doc, "{}\tshift, and go to state {}", symbol, id).unwrap();
-                }
-
-                Action::Reduce(id) => {
-                    writeln!(&mut doc, "{}\treduce using rule {}", symbol, id).unwrap();
-                }
-
-                Action::Accept => doc.push_str("accept\n"),
-            }
-        }
-    }
-
-    doc.push('\n');
-
-    for (symbol, id) in &state.gotos {
-        writeln!(&mut doc, "{}\tgo to state {}", symbol, id).unwrap();
-    }
-
-    doc
-}
-
 fn states(
     grammar: &Grammar,
     item_sets: &BTreeMap<BTreeSet<Item>, usize>,
@@ -315,7 +281,7 @@ fn states(
     states
 }
 
-pub(crate) fn parser_table(grammar: &Grammar) -> ParserTable {
+pub fn parser_table(grammar: &Grammar) -> ParserTable {
     let first_sets = compute_first_sets(grammar);
     let (item_sets, transitions) = items(grammar, &first_sets);
     let states = states(grammar, &item_sets, &transitions);
