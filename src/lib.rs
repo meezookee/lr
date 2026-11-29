@@ -17,6 +17,8 @@ use syn::{
 
 use automaton::{Action, Lookahead, State};
 
+use crate::automaton::RuleId;
+
 struct Grammar {
     rules: Vec<Rule>,
     start_symbol: Ident,
@@ -43,13 +45,6 @@ impl Grammar {
         symbols.extend(self.terminals());
         symbols
     }
-
-    fn rhs(&self, rule_id: RuleId) -> &[Ident] {
-        match rule_id {
-            RuleId::Start => slice::from_ref(&self.start_symbol),
-            RuleId::User(index) => &self.rules[index].rhs,
-        }
-    }
 }
 
 struct Rule {
@@ -57,12 +52,6 @@ struct Rule {
     rhs: Vec<Ident>,
     action: Ident,
     type_: Type,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum RuleId {
-    Start,
-    User(usize),
 }
 
 struct Args {
@@ -149,7 +138,7 @@ pub fn grammar(args: TokenStream, input: TokenStream) -> TokenStream {
             }
         });
 
-        let doc = generate_doc(state);
+        let doc = generate_doc(&grammar, state);
 
         let expanded = quote! {
             #[doc = #doc]
@@ -211,8 +200,48 @@ pub fn grammar(args: TokenStream, input: TokenStream) -> TokenStream {
     TokenStream::from(expanded)
 }
 
-fn generate_doc(state: &State) -> String {
+fn generate_doc(grammar: &Grammar, state: &State) -> String {
     let mut doc = String::new();
+
+    for item in &state.items {
+        match item.rule_id {
+            RuleId::Start => {
+                write!(&mut doc, "# $accept:").unwrap();
+                if item.dot == 0 {
+                    doc.push_str(" • ");
+                }
+                write!(&mut doc, "{}", grammar.start_symbol).unwrap();
+                if item.dot == 1 {
+                    doc.push_str(" • ");
+                }
+            }
+
+            RuleId::User(id) => {
+                let rule = &grammar.rules[id];
+                write!(&mut doc, "{} {}:", id, rule.lhs).unwrap();
+                for (i, symbol) in rule.rhs.iter().enumerate() {
+                    if i == item.dot {
+                        doc.push_str(" • ");
+                    } else {
+                        doc.push(' ');
+                    }
+                    write!(&mut doc, "{}", symbol).unwrap();
+                }
+                if item.dot == rule.rhs.len() {
+                    doc.push_str(" •");
+                }
+                doc.push_str(" [");
+                match &item.lookahead {
+                    Lookahead::Ident(ident) => write!(&mut doc, "{}", ident).unwrap(),
+                    Lookahead::End => doc.push('$'),
+                }
+                doc.push(']');
+                doc.push('\n');
+            }
+        }
+    }
+
+    doc.push('\n');
 
     for (lookahead, actions) in &state.actions {
         for action in actions {

@@ -1,7 +1,22 @@
-use crate::{Grammar, RuleId};
+use crate::Grammar;
 
 use std::collections::{BTreeMap, BTreeSet};
 use syn::Ident;
+
+impl Grammar {
+    fn rhs(&self, rule_id: RuleId) -> &[Ident] {
+        match rule_id {
+            RuleId::Start => std::slice::from_ref(&self.start_symbol),
+            RuleId::User(index) => &self.rules[index].rhs,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum RuleId {
+    Start,
+    User(usize),
+}
 
 struct FirstSet {
     terminals: BTreeSet<Ident>,
@@ -9,10 +24,10 @@ struct FirstSet {
 }
 
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
-struct Item {
-    rule_id: RuleId,
-    dot: usize,
-    lookahead: Lookahead,
+pub struct Item {
+    pub rule_id: RuleId,
+    pub dot: usize,
+    pub lookahead: Lookahead,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -233,14 +248,14 @@ fn items(
 
 fn states(
     grammar: &Grammar,
-    item_sets: &BTreeMap<BTreeSet<Item>, usize>,
+    item_sets: BTreeMap<BTreeSet<Item>, usize>,
     goto: &[BTreeMap<Ident, usize>],
 ) -> Vec<State> {
     let mut states = Vec::new();
     states.resize_with(item_sets.len(), State::default);
 
-    for (item_set, &state_id) in item_sets {
-        for item in item_set {
+    for (item_set, state_id) in item_sets {
+        for item in &item_set {
             match grammar.rhs(item.rule_id).get(item.dot) {
                 Some(symbol) => {
                     if grammar.terminals().contains(&symbol) {
@@ -276,6 +291,8 @@ fn states(
                 },
             }
         }
+
+        states[state_id].items = item_set;
     }
 
     states
@@ -284,7 +301,7 @@ fn states(
 pub fn parser_table(grammar: &Grammar) -> ParserTable {
     let first_sets = compute_first_sets(grammar);
     let (item_sets, transitions) = items(grammar, &first_sets);
-    let states = states(grammar, &item_sets, &transitions);
+    let states = states(grammar, item_sets, &transitions);
     ParserTable { states }
 }
 
@@ -294,6 +311,7 @@ pub struct ParserTable {
 
 #[derive(Default)]
 pub struct State {
+    pub items: BTreeSet<Item>,
     pub actions: BTreeMap<Lookahead, BTreeSet<Action>>,
     pub gotos: BTreeMap<Ident, usize>,
 }
