@@ -17,7 +17,7 @@ use syn::{
 
 use automaton::{Action, Lookahead, State};
 
-use crate::automaton::RuleId;
+use crate::automaton::{RuleId, ValueSource};
 
 struct Grammar {
     rules: Vec<Rule>,
@@ -101,7 +101,7 @@ pub fn grammar(args: TokenStream, input: TokenStream) -> TokenStream {
             let grammar = &grammar;
 
             let pattern = match lookahead {
-                Lookahead::Ident(ident) => quote! { Some(Token::#ident(token)) },
+                Lookahead::Ident(ident) => quote! { Some(Token::#ident(_)) },
                 Lookahead::End => quote! { None },
             };
 
@@ -109,9 +109,21 @@ pub fn grammar(args: TokenStream, input: TokenStream) -> TokenStream {
                 let block = match action {
                     Action::Shift(id) => {
                         let state_name = format_ident!("state{}", id);
+                        let Lookahead::Ident(lookahead) = lookahead else {
+                            unreachable!()
+                        };
+                        let shift_argument = state.transitions[lookahead].arguments.iter().map(
+                            |source| match source {
+                                ValueSource::Stack(i) => format_ident!("arg{i}"),
+                                ValueSource::Incoming => format_ident!("token"),
+                            },
+                        );
                         quote! {
-                            input.next().unwrap();
-                            self.#state_name(input)
+                            let token = match input.next().unwrap() {
+                                Token::#lookahead(token) => token,
+                                _ => unreachable!(),
+                            };
+                            self.#state_name(input, #( #shift_argument, )*)
                         }
                     }
 
@@ -135,34 +147,38 @@ pub fn grammar(args: TokenStream, input: TokenStream) -> TokenStream {
             })
         });
 
-        let goto = parser_table.states[id].gotos.iter().map(|(symbol, to)| {
+        let goto = state.gotos.iter().map(|(symbol, to)| {
             let state_name = format_ident!("state{to}");
+            let goto_argument =
+                state.transitions[symbol]
+                    .arguments
+                    .iter()
+                    .map(|source| match source {
+                        ValueSource::Stack(i) => format_ident!("arg{i}"),
+                        ValueSource::Incoming => format_ident!("value"),
+                    });
             quote! {
-                Value::#symbol(value) => self.#state_name(input, value),
+                Value::#symbol(value) => self.#state_name(input, #( #goto_argument, )*),
             }
         });
 
         let doc = generate_doc(&grammar, state);
 
-        let arg = state.stack.iter().enumerate().map(|(i, symbol)| {
-            let arg = format_ident!("arg{i}");
-            let type_ = grammar.symbol_type(symbol);
-            quote! { #arg: #type_ }
-        });
+        let parameter_name = (0..state.stack.len()).map(|i| format_ident!("arg{i}"));
+        let parameter_type = state.stack.iter().map(|symbol| grammar.symbol_type(symbol));
 
         let expanded = quote! {
             #[doc = #doc]
             fn #state_name(
                 &mut self,
                 input: &mut std::iter::Peekable<impl Iterator<Item = Token>>,
-                #( #arg, )*
+                #( #parameter_name: #parameter_type, )*
             ) -> Reduction {
                 let mut reduction = match input.peek() {
                     #( #action )*
                     _ => panic!("unexpected token"),
                 };
 
-                // Goto
                 while reduction.pop_count == 0 {
                     reduction = match reduction.value {
                         #( #goto )*
