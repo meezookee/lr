@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
+use std::slice;
 
 use proc_macro::TokenStream;
 use quote::{format_ident, quote};
@@ -8,9 +9,11 @@ use syn::{
     parse::{Parse, ParseStream},
     parse_macro_input,
 };
+use syn::{Type, parse_quote};
 
 struct Grammar {
     rules: Vec<Rule>,
+    start_symbol: Ident,
 }
 
 impl Grammar {
@@ -34,13 +37,26 @@ impl Grammar {
         symbols.extend(self.terminals());
         symbols
     }
+
+    fn rhs(&self, rule_id: RuleId) -> &[Ident] {
+        match rule_id {
+            RuleId::Start => slice::from_ref(&self.start_symbol),
+            RuleId::User(index) => &self.rules[index].rhs,
+        }
+    }
 }
 
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
 struct Item {
-    rule_id: usize,
+    rule_id: RuleId,
     dot: usize,
     lookahead: Lookahead,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum RuleId {
+    Start,
+    User(usize),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -148,8 +164,8 @@ fn closure(
         let mut additions = BTreeSet::new();
 
         for item in item_set.iter() {
-            let item_rule = &grammar.rules[item.rule_id];
-            let Some(lhs) = item_rule.rhs.get(item.dot) else {
+            let rhs = grammar.rhs(item.rule_id);
+            let Some(lhs) = rhs.get(item.dot) else {
                 continue;
             };
 
@@ -158,13 +174,11 @@ fn closure(
                     continue;
                 }
 
-                for lookahead in first_of_sequence(
-                    first_sets,
-                    &item_rule.rhs[item.dot + 1..],
-                    item.lookahead.clone(),
-                ) {
+                for lookahead in
+                    first_of_sequence(first_sets, &rhs[item.dot + 1..], item.lookahead.clone())
+                {
                     additions.insert(Item {
-                        rule_id,
+                        rule_id: RuleId::User(rule_id),
                         dot: 0,
                         lookahead,
                     });
@@ -191,7 +205,7 @@ fn goto(
     let mut result = BTreeSet::new();
 
     for item in from {
-        if grammar.rules[item.rule_id].rhs.get(item.dot) != Some(symbol) {
+        if grammar.rhs(item.rule_id).get(item.dot) != Some(symbol) {
             continue;
         }
         result.insert(Item {
@@ -210,17 +224,17 @@ fn items(
     first_sets: &BTreeMap<Ident, FirstSet>,
 ) -> (
     BTreeMap<BTreeSet<Item>, usize>,
-    BTreeMap<(usize, Ident), usize>,
+    BTreeMap<usize, BTreeMap<Ident, usize>>,
 ) {
     let mut initial = BTreeSet::from_iter([Item {
-        rule_id: 0,
+        rule_id: RuleId::Start,
         dot: 0,
         lookahead: Lookahead::End,
     }]);
     closure(grammar, first_sets, &mut initial);
     let mut closures = BTreeMap::from_iter([(initial, 0)]);
 
-    let mut transitions = BTreeMap::new();
+    let mut gotos = BTreeMap::<_, BTreeMap<_, _>>::new();
     let mut id = 1;
 
     loop {
@@ -243,7 +257,7 @@ fn items(
                     }
                 };
 
-                transitions.insert((*from_id, symbol), to_id);
+                gotos.entry(*from_id).or_default().insert(symbol, to_id);
             }
         }
 
@@ -256,7 +270,7 @@ fn items(
         }
     }
 
-    (closures, transitions)
+    (closures, gotos)
 }
 
 mod kw {
@@ -277,11 +291,11 @@ impl Parse for Args {
     }
 }
 
-#[derive(PartialEq, Eq, PartialOrd, Ord)]
 struct Rule {
     lhs: Ident,
     rhs: Vec<Ident>,
     action: Ident,
+    type_: Type,
 }
 
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
@@ -296,15 +310,18 @@ pub fn grammar(args: TokenStream, input: TokenStream) -> TokenStream {
     let args = parse_macro_input!(args as Args);
     let input = parse_macro_input!(input as ItemImpl);
 
-    let rules = match gather_rules(args.start.clone(), &input) {
+    let rules = match gather_rules(&input) {
         Ok(rules) => rules,
         Err(err) => return TokenStream::from(err.into_compile_error()),
     };
 
-    let grammar = Grammar { rules };
+    let grammar = Grammar {
+        rules,
+        start_symbol: args.start,
+    };
     let first_sets = compute_first_sets(&grammar);
-    let (item_sets, goto) = items(&grammar, &first_sets);
-    let actions = action_table(&grammar, &item_sets, &goto);
+    let (item_sets, gotos) = items(&grammar, &first_sets);
+    let actions = action_table(&grammar, &item_sets, &gotos);
 
     let mut item_impl = strip_attributes(input);
 
@@ -322,23 +339,23 @@ pub fn grammar(args: TokenStream, input: TokenStream) -> TokenStream {
 
             actions.iter().map(move |action| {
                 let block = match action {
-                    Action::Shift(goto) => {
-                        let goto_state_name = format_ident!("state{}", goto);
+                    Action::Shift(id) => {
+                        let state_name = format_ident!("state{}", id);
                         quote! {
                             input.next();
-                            #parser_name::#goto_state_name(input)
+                            #parser_name::#state_name(input)
                         }
                     }
 
-                    Action::Reduce(rule_id) => {
-                        let rule = &grammar.rules[*rule_id];
+                    Action::Reduce(id) => {
+                        let rule = &grammar.rules[*id];
                         let pop_count = rule.rhs.len();
                         let semantic_action = &rule.action;
-                        let rule_name = format_ident!("Rule{}", rule_id);
+                        let variant = &rule.lhs;
                         quote! {
                             return Reduction {
                                 pop_count: #pop_count,
-                                value: Value::#rule_name(#parser_name::#semantic_action()),
+                                value: Value::#variant(#parser_name::#semantic_action()),
                             };
                         }
                     }
@@ -350,7 +367,18 @@ pub fn grammar(args: TokenStream, input: TokenStream) -> TokenStream {
             })
         });
 
-        let goto = goto.iter().map(|_| quote! {});
+        let goto = match gotos.get(&id) {
+            Some(goto) => goto
+                .iter()
+                .map(|(symbol, to)| {
+                    let state_name = format_ident!("state{to}");
+                    quote! {
+                        Value::#symbol(value) => #parser_name::#state_name(input),
+                    }
+                })
+                .collect(),
+            None => Vec::new(),
+        };
 
         let doc = generate_doc(state);
 
@@ -368,6 +396,7 @@ pub fn grammar(args: TokenStream, input: TokenStream) -> TokenStream {
                 while reduction.pop_count == 0 {
                     reduction = match reduction.value {
                         #( #goto )*
+                        _ => unreachable!(),
                     };
                 }
 
@@ -381,15 +410,30 @@ pub fn grammar(args: TokenStream, input: TokenStream) -> TokenStream {
 
     let terminal = grammar.terminals();
 
+    // FIXME: ugly
+    let mut variants = grammar
+        .rules
+        .iter()
+        .map(|rule| (&rule.lhs, &rule.type_))
+        .collect::<Vec<_>>();
+    variants.sort_by_key(|(v, _)| (*v).clone());
+    variants.dedup_by_key(|(v, _)| v.clone());
+    let (variant, type_): (Vec<_>, Vec<_>) = variants.into_iter().unzip();
+
     let expanded = quote! {
         enum Token {
             #( #terminal(#terminal), )*
         }
-        enum Value {}
+
+        enum Value {
+            #( #variant(#type_), )*
+        }
+
         struct Reduction {
             pop_count: usize,
             value: Value
         }
+
         #item_impl
     };
 
@@ -405,6 +449,7 @@ fn generate_doc(state: &BTreeMap<Lookahead, BTreeSet<Action>>) -> String {
                 Lookahead::Ident(ident) => ident.to_string(),
                 Lookahead::End => "$".to_string(),
             };
+
             match action {
                 Action::Shift(id) => {
                     writeln!(&mut doc, "{}\tshift, and go to state {}", symbol, id).unwrap();
@@ -413,6 +458,7 @@ fn generate_doc(state: &BTreeMap<Lookahead, BTreeSet<Action>>) -> String {
                 Action::Reduce(id) => {
                     writeln!(&mut doc, "{}\treduce using rule {}", symbol, id).unwrap();
                 }
+
                 Action::Accept => doc.push_str("accept\n"),
             }
         }
@@ -424,37 +470,38 @@ fn generate_doc(state: &BTreeMap<Lookahead, BTreeSet<Action>>) -> String {
 fn action_table(
     grammar: &Grammar,
     item_sets: &BTreeMap<BTreeSet<Item>, usize>,
-    goto: &BTreeMap<(usize, Ident), usize>,
+    goto: &BTreeMap<usize, BTreeMap<Ident, usize>>,
 ) -> Vec<BTreeMap<Lookahead, BTreeSet<Action>>> {
     let mut actions = Vec::from_fn(item_sets.len(), |_| BTreeMap::<_, BTreeSet<_>>::new());
 
     for (item_set, &state_id) in item_sets {
         for item in item_set {
-            let item_rule = &grammar.rules[item.rule_id];
-            let symbol = item_rule.rhs.get(item.dot);
+            let symbol = grammar.rhs(item.rule_id).get(item.dot);
 
             match symbol {
                 Some(symbol) if grammar.terminals().contains(&symbol) => {
                     actions[state_id]
                         .entry(Lookahead::Ident(symbol.clone()))
                         .or_default()
-                        .insert(Action::Shift(goto[&(state_id, symbol.clone())]));
+                        .insert(Action::Shift(goto[&state_id][symbol]));
                 }
 
-                None => {
-                    if item.rule_id == 0 {
+                None => match item.rule_id {
+                    RuleId::User(rule_id) => {
+                        actions[state_id]
+                            .entry(item.lookahead.clone())
+                            .or_default()
+                            .insert(Action::Reduce(rule_id));
+                    }
+
+                    RuleId::Start => {
                         assert_eq!(item.lookahead, Lookahead::End);
                         actions[state_id]
                             .entry(Lookahead::End)
                             .or_default()
                             .insert(Action::Accept);
-                    } else {
-                        actions[state_id]
-                            .entry(item.lookahead.clone())
-                            .or_default()
-                            .insert(Action::Reduce(item.rule_id));
                     }
-                }
+                },
 
                 _ => {}
             }
@@ -488,13 +535,8 @@ fn strip_attributes(input: ItemImpl) -> ItemImpl {
     }
 }
 
-fn gather_rules(start: Ident, item_impl: &ItemImpl) -> Result<Vec<Rule>> {
-    let mut rules = vec![Rule {
-        lhs: format_ident!("__start"), // never used
-        rhs: vec![start],
-        action: format_ident!("accept"),
-    }];
-
+fn gather_rules(item_impl: &ItemImpl) -> Result<Vec<Rule>> {
+    let mut rules = Vec::new();
     for item in &item_impl.items {
         let ImplItem::Fn(item_fn) = item else {
             continue;
@@ -513,10 +555,16 @@ fn gather_rules(start: Ident, item_impl: &ItemImpl) -> Result<Vec<Rule>> {
                     rhs.push(input.parse()?);
                 }
 
+                let type_ = match &item_fn.sig.output {
+                    syn::ReturnType::Default => parse_quote! { () },
+                    syn::ReturnType::Type(_, t) => *t.clone(),
+                };
+
                 Ok(Rule {
                     lhs,
                     rhs,
                     action: item_fn.sig.ident.clone(),
+                    type_,
                 })
             })?);
         }

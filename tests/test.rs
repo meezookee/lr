@@ -25,7 +25,7 @@ impl Parser {
         lhs * rhs
     }
 
-    #[rule(Sum: Term)]
+    #[rule(Product: Term)]
     fn product_term(&mut self, value: u32) -> u32 {
         value
     }
