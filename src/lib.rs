@@ -45,6 +45,14 @@ impl Grammar {
         symbols.extend(self.terminals());
         symbols
     }
+
+    fn symbol_type(&self, symbol: &Ident) -> Type {
+        self.rules
+            .iter()
+            .find(|rule| &rule.lhs == symbol)
+            .map(|rule| rule.type_.clone())
+            .unwrap_or_else(|| parse_quote! { #symbol })
+    }
 }
 
 struct Rule {
@@ -89,12 +97,8 @@ pub fn grammar(args: TokenStream, input: TokenStream) -> TokenStream {
     for (id, state) in parser_table.states.iter().enumerate() {
         let state_name = format_ident!("state{}", id);
 
-        let arg: Vec<proc_macro2::TokenStream> = vec![];
-        let arg_type: Vec<proc_macro2::TokenStream> = vec![];
-
         let action = state.actions.iter().flat_map(|(lookahead, actions)| {
             let grammar = &grammar;
-            let arg = &arg;
 
             let pattern = match lookahead {
                 Lookahead::Ident(ident) => quote! { Some(Token::#ident(token)) },
@@ -107,7 +111,7 @@ pub fn grammar(args: TokenStream, input: TokenStream) -> TokenStream {
                         let state_name = format_ident!("state{}", id);
                         quote! {
                             input.next().unwrap();
-                            self.#state_name(input, #( #arg, )* token)
+                            self.#state_name(input)
                         }
                     }
 
@@ -119,7 +123,7 @@ pub fn grammar(args: TokenStream, input: TokenStream) -> TokenStream {
                         quote! {
                             return Reduction {
                                 pop_count: #pop_count,
-                                value: Value::#variant(self.#semantic_action(#( #arg, )* token)),
+                                value: Value::#variant(self.#semantic_action()),
                             };
                         }
                     }
@@ -140,12 +144,18 @@ pub fn grammar(args: TokenStream, input: TokenStream) -> TokenStream {
 
         let doc = generate_doc(&grammar, state);
 
+        let arg = state.stack.iter().enumerate().map(|(i, symbol)| {
+            let arg = format_ident!("arg{i}");
+            let type_ = grammar.symbol_type(symbol);
+            quote! { #arg: #type_ }
+        });
+
         let expanded = quote! {
             #[doc = #doc]
             fn #state_name(
                 &mut self,
                 input: &mut std::iter::Peekable<impl Iterator<Item = Token>>,
-                #( #arg: #arg_type, )*
+                #( #arg, )*
             ) -> Reduction {
                 let mut reduction = match input.peek() {
                     #( #action )*

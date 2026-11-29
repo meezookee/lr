@@ -298,10 +298,49 @@ fn states(
     states
 }
 
+fn stack_layout(grammar: &Grammar, items: &BTreeSet<Item>) -> Vec<Ident> {
+    items
+        .iter()
+        .filter(|item| 0 < item.dot)
+        .map(|item| &grammar.rhs(item.rule_id)[..item.dot])
+        .max_by_key(|prefix| prefix.len())
+        .map_or_else(Vec::new, <[_]>::to_vec)
+}
+
+fn propagate(transitions: &[BTreeMap<Ident, usize>], states: &mut [State]) {
+    for (from, symbols) in transitions.iter().enumerate() {
+        for (symbol, &to) in symbols {
+            let source_len = states[from].stack.len();
+            let destination = &states[to].stack;
+            let combined_len = source_len + 1;
+
+            let offset = combined_len - destination.len();
+
+            let arguments = (offset..combined_len)
+                .map(|source_index| {
+                    if source_index < source_len {
+                        ValueSource::Stack(source_index)
+                    } else {
+                        ValueSource::Incoming
+                    }
+                })
+                .collect();
+
+            states[from]
+                .transitions
+                .insert(symbol.clone(), Transition { to, arguments });
+        }
+    }
+}
+
 pub fn parser_table(grammar: &Grammar) -> ParserTable {
     let first_sets = compute_first_sets(grammar);
     let (item_sets, transitions) = items(grammar, &first_sets);
-    let states = states(grammar, item_sets, &transitions);
+    let mut states = states(grammar, item_sets, &transitions);
+    for state in &mut states {
+        state.stack = stack_layout(grammar, &state.items);
+    }
+    propagate(&transitions, &mut states);
     ParserTable { states }
 }
 
@@ -309,9 +348,22 @@ pub struct ParserTable {
     pub states: Vec<State>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ValueSource {
+    Stack(usize),
+    Incoming,
+}
+
+pub struct Transition {
+    pub to: usize,
+    pub arguments: Vec<ValueSource>,
+}
+
 #[derive(Default)]
 pub struct State {
     pub items: BTreeSet<Item>,
     pub actions: BTreeMap<Lookahead, BTreeSet<Action>>,
     pub gotos: BTreeMap<Ident, usize>,
+    pub stack: Vec<Ident>,
+    pub transitions: BTreeMap<Ident, Transition>,
 }
