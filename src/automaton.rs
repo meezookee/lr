@@ -328,7 +328,7 @@ fn propagate(transitions: &[BTreeMap<Ident, usize>], states: &mut [State]) {
 
             states[from]
                 .transitions
-                .insert(symbol.clone(), Transition { to, arguments });
+                .insert(symbol.clone(), Transition { arguments });
         }
     }
 }
@@ -355,7 +355,6 @@ pub enum ValueSource {
 }
 
 pub struct Transition {
-    pub to: usize,
     pub arguments: Vec<ValueSource>,
 }
 

@@ -112,10 +112,14 @@ pub fn grammar(args: TokenStream, input: TokenStream) -> TokenStream {
                         let Lookahead::Ident(lookahead) = lookahead else {
                             unreachable!()
                         };
+                        let token_type = grammar.symbol_type(lookahead);
                         let shift_argument = state.transitions[lookahead].arguments.iter().map(
                             |source| match source {
-                                ValueSource::Stack(i) => format_ident!("arg{i}"),
-                                ValueSource::Incoming => format_ident!("token"),
+                                ValueSource::Stack(i) => {
+                                    let arg = format_ident!("arg{i}");
+                                    quote! { #arg }
+                                }
+                                ValueSource::Incoming => quote! { &mut token },
                             },
                         );
                         quote! {
@@ -123,6 +127,7 @@ pub fn grammar(args: TokenStream, input: TokenStream) -> TokenStream {
                                 Token::#lookahead(token) => token,
                                 _ => unreachable!(),
                             };
+                            let mut token: Option<#token_type> = Some(token);
                             self.#state_name(input, #( #shift_argument, )*)
                         }
                     }
@@ -132,10 +137,19 @@ pub fn grammar(args: TokenStream, input: TokenStream) -> TokenStream {
                         let pop_count = rule.rhs.len();
                         let semantic_action = &rule.action;
                         let variant = &rule.lhs;
+                        let rhs_offset = state.stack.len() - pop_count;
+                        let semantic_arguments = rule.rhs.iter().enumerate().map(|(index, _)| {
+                            let slot = format_ident!("arg{}", rhs_offset + index);
+                            quote! {
+                                #slot.take().expect("reduction value slot must be initialized")
+                            }
+                        });
                         quote! {
                             return Reduction {
                                 pop_count: #pop_count,
-                                value: Value::#variant(self.#semantic_action()),
+                                value: Value::#variant(
+                                    self.#semantic_action(#( #semantic_arguments ),*)
+                                ),
                             };
                         }
                     }
@@ -149,23 +163,34 @@ pub fn grammar(args: TokenStream, input: TokenStream) -> TokenStream {
 
         let goto = state.gotos.iter().map(|(symbol, to)| {
             let state_name = format_ident!("state{to}");
+            let value_type = grammar.symbol_type(symbol);
             let goto_argument =
                 state.transitions[symbol]
                     .arguments
                     .iter()
                     .map(|source| match source {
-                        ValueSource::Stack(i) => format_ident!("arg{i}"),
-                        ValueSource::Incoming => format_ident!("value"),
+                        ValueSource::Stack(i) => {
+                            let arg = format_ident!("arg{i}");
+                            quote! { #arg }
+                        }
+                        ValueSource::Incoming => quote! { &mut value },
                     });
             quote! {
-                Value::#symbol(value) => self.#state_name(input, #( #goto_argument, )*),
+                Value::#symbol(value) => {
+                    let mut value: Option<#value_type> = Some(value);
+                    self.#state_name(input, #( #goto_argument, )*)
+                },
             }
         });
 
         let doc = generate_doc(&grammar, state);
 
         let parameter_name = (0..state.stack.len()).map(|i| format_ident!("arg{i}"));
-        let parameter_type = state.stack.iter().map(|symbol| grammar.symbol_type(symbol));
+        let parameter_type = state
+            .stack
+            .iter()
+            .map(|symbol| grammar.symbol_type(symbol))
+            .map(|type_| quote! { &mut Option<#type_> });
 
         let expanded = quote! {
             #[doc = #doc]
@@ -174,7 +199,7 @@ pub fn grammar(args: TokenStream, input: TokenStream) -> TokenStream {
                 input: &mut std::iter::Peekable<impl Iterator<Item = Token>>,
                 #( #parameter_name: #parameter_type, )*
             ) -> Reduction {
-                let mut reduction = match input.peek() {
+                let mut reduction: Reduction = match input.peek() {
                     #( #action )*
                     _ => panic!("unexpected token"),
                 };
