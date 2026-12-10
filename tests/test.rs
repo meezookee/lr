@@ -40,3 +40,20 @@ impl Parser {
         value
     }
 }
+
+#[test]
+fn one_two_three_seven() {
+    assert_eq!(
+        7,
+        Parser.parse(
+            [
+                Token::Num(Num(1)),
+                Token::Plus(Plus),
+                Token::Num(Num(2)),
+                Token::Times(Times),
+                Token::Num(Num(3))
+            ]
+            .into_iter()
+        )
+    );
+}

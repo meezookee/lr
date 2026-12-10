@@ -92,132 +92,11 @@ pub fn grammar(args: TokenStream, input: TokenStream) -> TokenStream {
     };
     let parser_table = automaton::parser_table(&grammar);
 
-    let mut item_impl = strip_attributes(input);
-
-    for (id, state) in parser_table.states.iter().enumerate() {
-        let state_name = format_ident!("state{}", id);
-
-        let action = state.actions.iter().flat_map(|(lookahead, actions)| {
-            let grammar = &grammar;
-
-            let pattern = match lookahead {
-                Lookahead::Ident(ident) => quote! { Some(Token::#ident(_)) },
-                Lookahead::End => quote! { None },
-            };
-
-            actions.iter().map(move |action| {
-                let block = match action {
-                    Action::Shift(id) => {
-                        let state_name = format_ident!("state{}", id);
-                        let Lookahead::Ident(lookahead) = lookahead else {
-                            unreachable!()
-                        };
-                        let token_type = grammar.symbol_type(lookahead);
-                        let shift_argument = state.transitions[lookahead].arguments.iter().map(
-                            |source| match source {
-                                ValueSource::Stack(i) => {
-                                    let arg = format_ident!("arg{i}");
-                                    quote! { #arg }
-                                }
-                                ValueSource::Incoming => quote! { &mut token },
-                            },
-                        );
-                        quote! {
-                            let token = match input.next().unwrap() {
-                                Token::#lookahead(token) => token,
-                                _ => unreachable!(),
-                            };
-                            let mut token: Option<#token_type> = Some(token);
-                            self.#state_name(input, #( #shift_argument, )*)
-                        }
-                    }
-
-                    Action::Reduce(id) => {
-                        let rule = &grammar.rules[*id];
-                        let pop_count = rule.rhs.len();
-                        let semantic_action = &rule.action;
-                        let variant = &rule.lhs;
-                        let rhs_offset = state.stack.len() - pop_count;
-                        let semantic_arguments = rule.rhs.iter().enumerate().map(|(index, _)| {
-                            let slot = format_ident!("arg{}", rhs_offset + index);
-                            quote! {
-                                #slot.take().expect("reduction value slot must be initialized")
-                            }
-                        });
-                        quote! {
-                            return Reduction {
-                                pop_count: #pop_count,
-                                value: Value::#variant(
-                                    self.#semantic_action(#( #semantic_arguments ),*)
-                                ),
-                            };
-                        }
-                    }
-
-                    Action::Accept => quote! {todo!()},
-                };
-
-                quote! { #pattern => { #block } }
-            })
-        });
-
-        let goto = state.gotos.iter().map(|(symbol, to)| {
-            let state_name = format_ident!("state{to}");
-            let value_type = grammar.symbol_type(symbol);
-            let goto_argument =
-                state.transitions[symbol]
-                    .arguments
-                    .iter()
-                    .map(|source| match source {
-                        ValueSource::Stack(i) => {
-                            let arg = format_ident!("arg{i}");
-                            quote! { #arg }
-                        }
-                        ValueSource::Incoming => quote! { &mut value },
-                    });
-            quote! {
-                Value::#symbol(value) => {
-                    let mut value: Option<#value_type> = Some(value);
-                    self.#state_name(input, #( #goto_argument, )*)
-                },
-            }
-        });
-
-        let doc = generate_doc(&grammar, state);
-
-        let parameter_name = (0..state.stack.len()).map(|i| format_ident!("arg{i}"));
-        let parameter_type = state
-            .stack
-            .iter()
-            .map(|symbol| grammar.symbol_type(symbol))
-            .map(|type_| quote! { &mut Option<#type_> });
-
-        let expanded = quote! {
-            #[doc = #doc]
-            fn #state_name(
-                &mut self,
-                input: &mut std::iter::Peekable<impl Iterator<Item = Token>>,
-                #( #parameter_name: #parameter_type, )*
-            ) -> Reduction {
-                let mut reduction: Reduction = match input.peek() {
-                    #( #action )*
-                    _ => panic!("unexpected token"),
-                };
-
-                while reduction.pop_count == 0 {
-                    reduction = match reduction.value {
-                        #( #goto )*
-                        _ => unreachable!(),
-                    };
-                }
-
-                reduction.pop_count -= 1;
-                reduction
-            }
-        };
-
-        item_impl.items.push(ImplItem::Verbatim(expanded));
-    }
+    let item_fn = parser_table
+        .states
+        .iter()
+        .enumerate()
+        .map(|(id, state)| state_fn(&grammar, id, state));
 
     let terminal = grammar.terminals();
 
@@ -231,97 +110,167 @@ pub fn grammar(args: TokenStream, input: TokenStream) -> TokenStream {
     variants.dedup_by_key(|(v, _)| v.clone());
     let (variant, type_): (Vec<_>, Vec<_>) = variants.into_iter().unzip();
 
+    let parser_type = input.self_ty.clone();
+    let accept_type = &grammar
+        .rules
+        .iter()
+        .find(|rule| rule.lhs == grammar.start_symbol)
+        .unwrap()
+        .type_;
+
+    let item_impl = strip_attributes(input);
+
     let expanded = quote! {
+        #item_impl
+
         enum Token {
             #( #terminal(#terminal), )*
         }
 
+        #[derive(Debug)]
         enum Value {
+            __accept(#accept_type),
             #( #variant(#type_), )*
         }
 
-        struct Reduction {
-            pop_count: usize,
-            value: Value
-        }
+        impl #parser_type {
+            fn parse(&mut self, input: impl Iterator<Item = Token>) -> #accept_type {
+                let mut input = input.peekable();
+                let (pop_count, value) = self.state0(&mut input);
+                assert_eq!(pop_count, 0);
+                let Value::__accept(value) = value else {
+                    panic!("unexpected result {:?}", value)
+                };
+                value
+            }
 
-        #item_impl
+            #( #item_fn )*
+        }
     };
 
     TokenStream::from(expanded)
 }
 
-fn generate_doc(grammar: &Grammar, state: &State) -> String {
-    let mut doc = String::new();
+fn state_fn(grammar: &Grammar, id: usize, state: &State) -> proc_macro2::TokenStream {
+    let action = state.actions.iter().flat_map(|(lookahead, actions)| {
+        actions.iter().map(move |action| match action {
+            Action::Shift(id) => {
+                let state_name = format_ident!("state{}", id);
+                let Lookahead::Ident(lookahead) = lookahead else {
+                    unreachable!()
+                };
+                let shift_argument =
+                    state.transitions[lookahead]
+                        .arguments
+                        .iter()
+                        .map(|source| match source {
+                            ValueSource::Stack(i) => {
+                                let arg = format_ident!("arg{i}");
+                                quote! { #arg }
+                            }
+                            ValueSource::Incoming => quote! { &mut token },
+                        });
 
-    for item in &state.items {
-        match item.rule_id {
-            RuleId::Start => {
-                write!(&mut doc, "# $accept:").unwrap();
-                if item.dot == 0 {
-                    doc.push_str(" • ");
-                }
-                write!(&mut doc, "{}", grammar.start_symbol).unwrap();
-                if item.dot == 1 {
-                    doc.push_str(" • ");
-                }
-            }
-
-            RuleId::User(id) => {
-                let rule = &grammar.rules[id];
-                write!(&mut doc, "{} {}:", id, rule.lhs).unwrap();
-                for (i, symbol) in rule.rhs.iter().enumerate() {
-                    if i == item.dot {
-                        doc.push_str(" • ");
-                    } else {
-                        doc.push(' ');
+                quote! {
+                    Some(Token::#lookahead(_)) => {
+                        let Some(Token::#lookahead(token)) = input.next() else {
+                            unsafe { std::hint::unreachable_unchecked() }
+                        };
+                        let mut token = Some(token);
+                        self.#state_name(input, #( #shift_argument, )*)
                     }
-                    write!(&mut doc, "{}", symbol).unwrap();
                 }
-                if item.dot == rule.rhs.len() {
-                    doc.push_str(" •");
-                }
-                doc.push_str(" [");
-                match &item.lookahead {
-                    Lookahead::Ident(ident) => write!(&mut doc, "{}", ident).unwrap(),
-                    Lookahead::End => doc.push('$'),
-                }
-                doc.push(']');
-                doc.push('\n');
             }
+
+            Action::Reduce(id) => {
+                let pattern = match lookahead {
+                    Lookahead::Ident(ident) => quote! { Some(Token::#ident(_)) },
+                    Lookahead::End => quote! { None },
+                };
+                let rule = &grammar.rules[*id];
+                let pop_count = rule.rhs.len() - 1;
+                let semantic_action = &rule.action;
+                let variant = &rule.lhs;
+                let rhs_offset = state.stack.len() - rule.rhs.len();
+                let semantic_arguments = rule.rhs.iter().enumerate().map(|(index, _)| {
+                    let slot = format_ident!("arg{}", rhs_offset + index);
+                    quote! {
+                        #slot.take().expect("reduction value slot must be initialized")
+                    }
+                });
+
+                quote! {
+                    #pattern => return (
+                        #pop_count,
+                        Value::#variant(
+                            self.#semantic_action(#( #semantic_arguments ),*)
+                        ),
+                    ),
+                }
+            }
+
+            Action::Accept => {
+                let pattern = match lookahead {
+                    Lookahead::Ident(ident) => quote! { Some(Token::#ident(_)) },
+                    Lookahead::End => quote! { None },
+                };
+
+                quote! { #pattern => return (1, Value::__accept(arg0.take().unwrap())), }
+            }
+        })
+    });
+
+    let goto = state.gotos.iter().map(|(symbol, to)| {
+        let state_name = format_ident!("state{to}");
+        let goto_argument = state.transitions[symbol]
+            .arguments
+            .iter()
+            .map(|source| match source {
+                ValueSource::Stack(i) => {
+                    let arg = format_ident!("arg{i}");
+                    quote! { #arg }
+                }
+                ValueSource::Incoming => quote! { &mut value },
+            });
+
+        quote! {
+            Value::#symbol(value) => {
+                let mut value = Some(value);
+                self.#state_name(input, #( #goto_argument, )*)
+            },
         }
-    }
+    });
 
-    doc.push('\n');
+    let state_name = format_ident!("state{}", id);
+    let parameter_name = (0..state.stack.len()).map(|i| format_ident!("arg{i}"));
+    let parameter_type = state
+        .stack
+        .iter()
+        .map(|symbol| grammar.symbol_type(symbol))
+        .map(|type_| quote! { &mut Option<#type_> });
 
-    for (lookahead, actions) in &state.actions {
-        for action in actions {
-            let symbol = match lookahead {
-                Lookahead::Ident(ident) => ident.to_string(),
-                Lookahead::End => "$".to_string(),
+    quote! {
+        fn #state_name(
+            &mut self,
+            input: &mut std::iter::Peekable<impl Iterator<Item = Token>>,
+            #( #parameter_name: #parameter_type, )*
+        ) -> (usize, Value) {
+            let mut reduction: (usize, Value) = match input.peek() {
+                #( #action )*
+                _ => panic!("unexpected token"),
             };
 
-            match action {
-                Action::Shift(id) => {
-                    writeln!(&mut doc, "{}\tshift, and go to state {}", symbol, id).unwrap();
-                }
-
-                Action::Reduce(id) => {
-                    writeln!(&mut doc, "{}\treduce using rule {}", symbol, id).unwrap();
-                }
-
-                Action::Accept => doc.push_str("accept\n"),
+            while reduction.0 == 0 {
+                reduction = match reduction.1 {
+                    #( #goto )*
+                    _ => unreachable!(),
+                };
             }
+
+            reduction.0 -= 1;
+            reduction
         }
     }
-
-    doc.push('\n');
-
-    for (symbol, id) in &state.gotos {
-        writeln!(&mut doc, "{}\tgo to state {}", symbol, id).unwrap();
-    }
-
-    doc
 }
 
 fn strip_attributes(input: ItemImpl) -> ItemImpl {
