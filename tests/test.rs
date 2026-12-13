@@ -44,7 +44,7 @@ impl Parser {
 #[test]
 fn one_two_three_seven() {
     assert_eq!(
-        7,
+        Ok(7),
         Parser.parse(
             [
                 Token::Num(Num(1)),

@@ -4,8 +4,7 @@ mod kw {
     syn::custom_keyword!(start);
 }
 
-use std::fmt::Write as _;
-use std::{collections::BTreeSet, slice};
+use std::collections::BTreeSet;
 
 use proc_macro::TokenStream;
 use quote::{format_ident, quote};
@@ -15,9 +14,7 @@ use syn::{
     parse_macro_input, parse_quote,
 };
 
-use automaton::{Action, Lookahead, State};
-
-use crate::automaton::{RuleId, ValueSource};
+use automaton::{Action, Lookahead, State, ValueSource};
 
 struct Grammar {
     rules: Vec<Rule>,
@@ -127,21 +124,23 @@ pub fn grammar(args: TokenStream, input: TokenStream) -> TokenStream {
             #( #terminal(#terminal), )*
         }
 
-        #[derive(Debug)]
         enum Value {
             __accept(#accept_type),
             #( #variant(#type_), )*
         }
 
+        #[derive(Debug, PartialEq)]
+        struct Error;
+
         impl #parser_type {
-            fn parse(&mut self, input: impl Iterator<Item = Token>) -> #accept_type {
+            fn parse(&mut self, input: impl Iterator<Item=Token>) -> Result<#accept_type, Error> {
                 let mut input = input.peekable();
-                let (pop_count, value) = self.state0(&mut input);
+                let (pop_count, value) = self.state0(&mut input)?;
                 assert_eq!(pop_count, 0);
                 let Value::__accept(value) = value else {
-                    panic!("unexpected result {:?}", value)
+                    panic!("unexpected internal value");
                 };
-                value
+                Ok(value)
             }
 
             #( #item_fn )*
@@ -177,7 +176,7 @@ fn state_fn(grammar: &Grammar, id: usize, state: &State) -> proc_macro2::TokenSt
                             unsafe { std::hint::unreachable_unchecked() }
                         };
                         let mut token = Some(token);
-                        self.#state_name(input, #( #shift_argument, )*)
+                        self.#state_name(input, #( #shift_argument, )*)?
                     }
                 }
             }
@@ -200,12 +199,12 @@ fn state_fn(grammar: &Grammar, id: usize, state: &State) -> proc_macro2::TokenSt
                 });
 
                 quote! {
-                    #pattern => return (
+                    #pattern => return Ok((
                         #pop_count,
                         Value::#variant(
                             self.#semantic_action(#( #semantic_arguments ),*)
                         ),
-                    ),
+                    )),
                 }
             }
 
@@ -215,7 +214,7 @@ fn state_fn(grammar: &Grammar, id: usize, state: &State) -> proc_macro2::TokenSt
                     Lookahead::End => quote! { None },
                 };
 
-                quote! { #pattern => return (1, Value::__accept(arg0.take().unwrap())), }
+                quote! { #pattern => return Ok((1, Value::__accept(arg0.take().unwrap()))), }
             }
         })
     });
@@ -236,7 +235,7 @@ fn state_fn(grammar: &Grammar, id: usize, state: &State) -> proc_macro2::TokenSt
         quote! {
             Value::#symbol(value) => {
                 let mut value = Some(value);
-                self.#state_name(input, #( #goto_argument, )*)
+                self.#state_name(input, #( #goto_argument, )*)?
             },
         }
     });
@@ -252,12 +251,12 @@ fn state_fn(grammar: &Grammar, id: usize, state: &State) -> proc_macro2::TokenSt
     quote! {
         fn #state_name(
             &mut self,
-            input: &mut std::iter::Peekable<impl Iterator<Item = Token>>,
+            input: &mut std::iter::Peekable<impl Iterator<Item=Token>>,
             #( #parameter_name: #parameter_type, )*
-        ) -> (usize, Value) {
+        ) -> Result<(usize, Value), Error> {
             let mut reduction: (usize, Value) = match input.peek() {
                 #( #action )*
-                _ => panic!("unexpected token"),
+                _ => return Err(Error),
             };
 
             while reduction.0 == 0 {
@@ -268,7 +267,7 @@ fn state_fn(grammar: &Grammar, id: usize, state: &State) -> proc_macro2::TokenSt
             }
 
             reduction.0 -= 1;
-            reduction
+            Ok(reduction)
         }
     }
 }
