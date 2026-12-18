@@ -250,17 +250,19 @@ fn states(
     grammar: &Grammar,
     item_sets: BTreeMap<BTreeSet<Item>, usize>,
     goto: &[BTreeMap<Ident, usize>],
-) -> Vec<State> {
+) -> Result<Vec<State>, Vec<Conflict>> {
     let mut states = Vec::new();
     states.resize_with(item_sets.len(), State::default);
+
+    let mut actions = Vec::<BTreeMap<Lookahead, BTreeSet<_>>>::new();
+    actions.resize_with(item_sets.len(), BTreeMap::new);
 
     for (item_set, state_id) in item_sets {
         for item in &item_set {
             match grammar.rhs(item.rule_id).get(item.dot) {
                 Some(symbol) => {
                     if grammar.terminals().contains(&symbol) {
-                        states[state_id]
-                            .actions
+                        actions[state_id]
                             .entry(Lookahead::Ident(symbol.clone()))
                             .or_default()
                             .insert(Action::Shift(goto[state_id][symbol]));
@@ -273,8 +275,7 @@ fn states(
 
                 None => match item.rule_id {
                     RuleId::User(rule_id) => {
-                        states[state_id]
-                            .actions
+                        actions[state_id]
                             .entry(item.lookahead.clone())
                             .or_default()
                             .insert(Action::Reduce(rule_id));
@@ -282,8 +283,7 @@ fn states(
 
                     RuleId::Start => {
                         assert_eq!(item.lookahead, Lookahead::End);
-                        states[state_id]
-                            .actions
+                        actions[state_id]
                             .entry(Lookahead::End)
                             .or_default()
                             .insert(Action::Accept);
@@ -295,7 +295,29 @@ fn states(
         states[state_id].items = item_set;
     }
 
-    states
+    let mut conflicts = Vec::new();
+    for (id, (state, actions)) in states.iter_mut().zip(actions).enumerate() {
+        for (lookahead, mut actions) in actions {
+            if actions.len() == 1 {
+                state
+                    .actions
+                    .insert(lookahead, actions.pop_first().unwrap());
+            } else {
+                conflicts.push(Conflict {
+                    state_id: id,
+                    lookahead,
+                    actions,
+                    rule_ids: state.items.iter().map(|item| item.rule_id).collect(),
+                });
+            }
+        }
+    }
+
+    if conflicts.is_empty() {
+        Ok(states)
+    } else {
+        Err(conflicts)
+    }
 }
 
 fn stack_layout(grammar: &Grammar, items: &BTreeSet<Item>) -> Vec<Ident> {
@@ -333,15 +355,15 @@ fn propagate(transitions: &[BTreeMap<Ident, usize>], states: &mut [State]) {
     }
 }
 
-pub fn parser_table(grammar: &Grammar) -> ParserTable {
+pub fn parser_table(grammar: &Grammar) -> Result<ParserTable, Vec<Conflict>> {
     let first_sets = compute_first_sets(grammar);
     let (item_sets, transitions) = items(grammar, &first_sets);
-    let mut states = states(grammar, item_sets, &transitions);
+    let mut states = states(grammar, item_sets, &transitions)?;
     for state in &mut states {
         state.stack = stack_layout(grammar, &state.items);
     }
     propagate(&transitions, &mut states);
-    ParserTable { states }
+    Ok(ParserTable { states })
 }
 
 pub struct ParserTable {
@@ -361,8 +383,15 @@ pub struct Transition {
 #[derive(Default)]
 pub struct State {
     pub items: BTreeSet<Item>,
-    pub actions: BTreeMap<Lookahead, BTreeSet<Action>>,
+    pub actions: BTreeMap<Lookahead, Action>,
     pub gotos: BTreeMap<Ident, usize>,
     pub stack: Vec<Ident>,
     pub transitions: BTreeMap<Ident, Transition>,
+}
+
+pub struct Conflict {
+    pub state_id: usize,
+    pub lookahead: Lookahead,
+    pub actions: BTreeSet<Action>,
+    pub rule_ids: Vec<RuleId>,
 }

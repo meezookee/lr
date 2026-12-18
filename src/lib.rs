@@ -7,14 +7,15 @@ mod kw {
 use std::collections::BTreeSet;
 
 use proc_macro::TokenStream;
-use quote::{format_ident, quote};
+use proc_macro2::Span;
+use quote::{format_ident, quote, quote_spanned};
 use syn::{
     Ident, ImplItem, ImplItemFn, ItemImpl, Result, Token, Type,
     parse::{Parse, ParseStream},
     parse_macro_input, parse_quote,
 };
 
-use automaton::{Action, Lookahead, State, ValueSource};
+use automaton::{Action, Conflict, Lookahead, RuleId, State, ValueSource};
 
 struct Grammar {
     rules: Vec<Rule>,
@@ -87,7 +88,12 @@ pub fn grammar(args: TokenStream, input: TokenStream) -> TokenStream {
         rules,
         start_symbol: args.start,
     };
-    let parser_table = automaton::parser_table(&grammar);
+    let parser_table = match automaton::parser_table(&grammar) {
+        Ok(parser_table) => parser_table,
+        Err(conflicts) => {
+            return TokenStream::from(report_errors(&grammar, &conflicts));
+        }
+    };
 
     let item_fn = parser_table
         .states
@@ -150,9 +156,33 @@ pub fn grammar(args: TokenStream, input: TokenStream) -> TokenStream {
     TokenStream::from(expanded)
 }
 
+fn report_errors(grammar: &Grammar, conflicts: &[Conflict]) -> proc_macro2::TokenStream {
+    conflicts
+        .into_iter()
+        .flat_map(|conflict| {
+            (conflict
+                .rule_ids
+                .iter()
+                .copied()
+                .map(|rule_id| match rule_id {
+                    RuleId::Start => quote_spanned! {Span::call_site() => compile_error!("conflict detected on this rule");},
+                    RuleId::User(rule_id) => quote_spanned! {grammar.rules[rule_id].lhs.span() => compile_error!("conflict detected on this rule");},
+                })).chain([
+            match &conflict.lookahead {
+                Lookahead::Ident(ident) => {
+                    quote_spanned! {ident.span() => compile_error!("conflict detected");}
+                }
+                Lookahead::End => {
+                    quote_spanned! {Span::call_site() => compile_error!("conflict detected");}
+                }
+            }])
+        })
+        .collect()
+}
+
 fn state_fn(grammar: &Grammar, id: usize, state: &State) -> proc_macro2::TokenStream {
-    let action = state.actions.iter().flat_map(|(lookahead, actions)| {
-        actions.iter().map(move |action| match action {
+    let action = state.actions.iter().flat_map(|(lookahead, action)| {
+        match action {
             Action::Shift(id) => {
                 let state_name = format_ident!("state{}", id);
                 let Lookahead::Ident(lookahead) = lookahead else {
@@ -217,7 +247,7 @@ fn state_fn(grammar: &Grammar, id: usize, state: &State) -> proc_macro2::TokenSt
 
                 quote! { #pattern => return Ok((1, Value::__accept(arg0.take().unwrap()))), }
             }
-        })
+        }
     });
 
     let goto = state.gotos.iter().map(|(symbol, to)| {

@@ -31,7 +31,7 @@ impl Parser {
     }
 
     #[rule(Product: Product Times Term)]
-    fn product(&mut self, lhs: u32, _times: Times, rhs: u32) -> u32 {
+    fn product2(&mut self, lhs: u32, _times: Times, rhs: u32) -> u32 {
         lhs * rhs
     }
 
