@@ -173,6 +173,7 @@ fn state_fn(grammar: &Grammar, id: usize, state: &State) -> proc_macro2::TokenSt
                 quote! {
                     Some(Token::#lookahead(_)) => {
                         let Some(Token::#lookahead(token)) = input.next() else {
+                            // Safety: it's already peeked
                             unsafe { std::hint::unreachable_unchecked() }
                         };
                         let mut token = Some(token);
@@ -187,7 +188,7 @@ fn state_fn(grammar: &Grammar, id: usize, state: &State) -> proc_macro2::TokenSt
                     Lookahead::End => quote! { None },
                 };
                 let rule = &grammar.rules[*id];
-                let pop_count = rule.rhs.len() - 1;
+                let pop_count = rule.rhs.len();
                 let semantic_action = &rule.action;
                 let variant = &rule.lhs;
                 let rhs_offset = state.stack.len() - rule.rhs.len();
@@ -199,12 +200,12 @@ fn state_fn(grammar: &Grammar, id: usize, state: &State) -> proc_macro2::TokenSt
                 });
 
                 quote! {
-                    #pattern => return Ok((
+                    #pattern => (
                         #pop_count,
                         Value::#variant(
                             self.#semantic_action(#( #semantic_arguments ),*)
                         ),
-                    )),
+                    ),
                 }
             }
 
@@ -254,11 +255,13 @@ fn state_fn(grammar: &Grammar, id: usize, state: &State) -> proc_macro2::TokenSt
             input: &mut std::iter::Peekable<impl Iterator<Item=Token>>,
             #( #parameter_name: #parameter_type, )*
         ) -> Result<(usize, Value), Error> {
+            #[deny(unreachable_patterns)]
             let mut reduction: (usize, Value) = match input.peek() {
                 #( #action )*
                 _ => return Err(Error),
             };
 
+            #[allow(unreachable_code)]
             while reduction.0 == 0 {
                 reduction = match reduction.1 {
                     #( #goto )*

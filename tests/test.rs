@@ -8,8 +8,18 @@ struct RParen;
 struct Plus;
 struct Times;
 
-#[grammar(start = Sum)]
+#[grammar(start = Expr)]
 impl Parser {
+    #[rule(Expr:)]
+    fn empty(&mut self) -> Option<u32> {
+        None
+    }
+
+    #[rule(Expr: Sum)]
+    fn expr_sum(&mut self, sum: u32) -> Option<u32> {
+        Some(sum)
+    }
+
     #[rule(Sum: Sum Plus Product)]
     fn sum(&mut self, lhs: u32, _plus: Plus, rhs: u32) -> u32 {
         lhs + rhs
@@ -44,7 +54,7 @@ impl Parser {
 #[test]
 fn one_two_three_seven() {
     assert_eq!(
-        Ok(7),
+        Ok(Some(7)),
         Parser.parse(
             [
                 Token::Num(Num(1)),
@@ -56,4 +66,9 @@ fn one_two_three_seven() {
             .into_iter()
         )
     );
+}
+
+#[test]
+fn empty() {
+    assert_eq!(Ok(None), Parser.parse([].into_iter()))
 }
